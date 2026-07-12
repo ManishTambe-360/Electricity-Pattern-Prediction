@@ -1,0 +1,17 @@
+# Virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# MLflow runs
+mlruns/
+
+# Data and artifacts
+data/raw/
+data/scalers/
+models/
+
+# Environment secrets
+.env

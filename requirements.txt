@@ -1,0 +1,15 @@
+pandas
+numpy
+matplotlib
+seaborn
+plotly
+scikit-learn
+xgboost
+tensorflow
+prophet
+statsmodels
+mlflow
+openpyxl
+joblib
+holidays
+streamlit
