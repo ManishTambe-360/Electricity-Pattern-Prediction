@@ -1,0 +1,32 @@
+Phase 10 - Final Model Comparison Conclusion
+==================================================
+
+Full comparison table (sorted by MAPE, lower is better):
+                         model         RMSE          MAE      MAPE                               best_use
+                       XGBoost  3064.719464  1979.930046  1.021440 Feature-based short-horizon prediction
+                          LSTM  2794.695557  2146.789062  1.167458             Long sequence dependencies
+                           GRU  3045.782227  2295.282959  1.221254                 Fast sequence modeling
+ARIMA (most recent year: 2024) 15653.354625 13269.602752  7.110267        Cycle detection (recent period)
+                        SARIMA 18743.968865 15953.016487  8.437652                 Weekly seasonal cycles
+        ARIMA (6-year average) 20709.780426 17727.109552 12.121736     Cycle detection (long-run average)
+                       Prophet 27101.450870 23783.640477 12.490613         Holiday & seasonal forecasting
+
+Best overall (lowest MAPE): XGBoost (1.02% MAPE)
+
+Important context:
+- XGBoost, LSTM, and GRU rely heavily on the previous hour's actual demand
+  (lag_1hr / recent windowed values). This makes them very strong for
+  short-horizon (1-hour-ahead) forecasting where recent actuals are known,
+  but their advantage shrinks for longer-horizon forecasts (e.g. 'next 2 days'),
+  since future actuals to feed the lag features won't be available.
+- SARIMA and Prophet don't depend on the immediately preceding actual value,
+  making them more appropriate for genuine multi-step-ahead forecasting,
+  even though their MAPE looks higher on this 1-step-style evaluation.
+- ARIMA is intentionally the simplest baseline; its yearly models show it
+  performs noticeably worse during anomalous periods (e.g. 2020/COVID),
+  consistent with its limited ability to adapt to regime changes.
+
+Recommendation for the dashboard (Phase 12):
+- Use XGBoost or LSTM/GRU for short-horizon (next few hours) predictions.
+- Use SARIMA or Prophet for longer-horizon (multi-day) predictions, since
+  they don't require unavailable future lag values.
