@@ -1,0 +1,3 @@
+model,RMSE,MAE,MAPE,best_params
+XGBoost_baseline,3222.4703365055393,2100.432884383054,1.0870614352669528,
+XGBoost_tuned,3064.7194637164007,1979.9300455057992,1.0214396646126984,"{'subsample': 0.9, 'n_estimators': 300, 'max_depth': 5, 'learning_rate': 0.1, 'colsample_bytree': 1.0}"
