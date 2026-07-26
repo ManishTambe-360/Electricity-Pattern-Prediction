@@ -1,0 +1,2 @@
+model,granularity,seasonality_mode,changepoint_prior_scale,used_temperature_regressor,RMSE,MAE,MAPE
+Prophet,hourly,additive,0.01,True,27101.45086962999,23783.64047689712,12.490613196833928
