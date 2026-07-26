@@ -1,0 +1,27 @@
+Initial Observations
+=====================
+
+hourlyLoadDataIndia.xlsx
+    Shape: (46728, 8)
+    Date range: 2019-01-01 00:00:00 to 2024-04-30 23:00:00
+    Missing hourly timestamps in range: 0
+    Detected datetime column: datetime
+    Detected national demand column: National Hourly Demand
+    Detected regional columns: ['Northen Region Hourly Demand', 'Western Region Hourly Demand', 'Eastern Region Hourly Demand', 'Southern Region Hourly Demand', 'North-Eastern Region Hourly Demand']
+    Columns with missing values:
+        none
+
+monthly_temp.xlsx
+    Shape: (36, 5)
+    Date range: 2019-01-01 00:00:00 to 2021-01-01 00:00:00
+    Detected datetime column: Year+Month
+    Detected temperature column: max_temp
+    Columns with missing values:
+        none
+
+Notes for cleaning step:
+    - Confirm whether missing hourly timestamps above need forward-fill.
+    - Confirm date-key granularity mismatch between hourly load data and
+      temperature data before merging (temp will likely need to be
+      upsampled/broadcast to hourly, or load resampled to match).
+    - Review any extreme outliers visible in raw_national_demand.png.

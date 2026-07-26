@@ -10,8 +10,7 @@ mlruns/
 
 # Data and artifacts
 data/raw/
-data/scalers/
-models/
+
 
 # Environment secrets
 .env
