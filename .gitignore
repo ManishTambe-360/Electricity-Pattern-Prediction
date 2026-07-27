@@ -8,8 +8,7 @@ __pycache__/
 # MLflow runs
 mlruns/
 
-# Data and artifacts
-data/raw/
+
 
 
 # Environment secrets
