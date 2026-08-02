@@ -1,294 +1,342 @@
-from pathlib import Path
+"""
+src/predict.py
 
-import joblib
+Loads any saved model (National or Regional) and runs predictions.
+Powers dashboard/pages/02_predict.py.
+
+UPDATE: Regional predictions are now implemented for all 5 live models
+(XGBoost, SARIMA, Prophet, LSTM, GRU) using the models trained in
+notebooks/13-17_regional_*.py. ARIMA remains National-only (unbuilt —
+see load_model()'s NotImplementedError).
+
+Design choices (unchanged from before):
+  1. Model/horizon guardrail: SOFT WARNING (ALLOW_OVERRIDE = True below).
+  2. Prophet future temperature: historical monthly average (seasonal estimate).
+"""
+
+import os
+import pickle
 import numpy as np
 import pandas as pd
-import tensorflow as tf
 
-from .load_data import load_clean_data, load_featured_data, SCALER_DIR
-from .preprocess import build_climatology, estimate_value
-from .features import add_time_features, compute_lag_and_rolling, REGION_COLS, FEATURE_COLS, TARGET_COL
+from src import load_data, features, evaluate
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-MODEL_DIR = BASE_DIR / "models"
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODELS_DIR = os.path.join(PROJECT_ROOT, "models")
+REGIONAL_MODELS_DIR = os.path.join(MODELS_DIR, "regional")
+SCALER_PATH = os.path.join(PROJECT_ROOT, "data", "scalers", "minmax_scaler.pkl")
+REGIONAL_SCALER_DIR = os.path.join(PROJECT_ROOT, "data", "scalers", "regional")
 
-WINDOW_SIZE = 24
-SHORT_HORIZON_HOURS = 48   # <=48h -> ML/DL models; beyond -> SARIMA/Prophet
-TEMP_COL = "max_temp"
+ALLOW_OVERRIDE = True
 
-SHORT_HORIZON_MODELS = ["xgboost", "lstm", "gru"]
-LONG_HORIZON_MODELS = ["sarima", "prophet"]
-
-
-def recommend_model(horizon_hours: int) -> str:
-    """Guided recommendation, per the project's Phase 10 conclusion:
-    short horizons favor lag-dependent ML/DL models, long horizons favor
-    SARIMA/Prophet, which don't rely on knowing recent actuals.
-    Callers may override this and request any model directly.
-    """
-    return "xgboost" if horizon_hours <= SHORT_HORIZON_HOURS else "sarima"
-
-
-def load_model_by_name(name: str):
-    name = name.lower()
-    if name == "xgboost":
-        return joblib.load(MODEL_DIR / "xgboost_model.pkl")
-    if name == "sarima":
-        return joblib.load(MODEL_DIR / "sarima_model.pkl")
-    if name == "arima":
-        return joblib.load(MODEL_DIR / "arima_model.pkl")
-    if name == "prophet":
-        from prophet.serialize import model_from_json
-        with open(MODEL_DIR / "prophet_model.json") as f:
-            return model_from_json(f.read())
-    if name in ("lstm", "gru"):
-        return tf.keras.models.load_model(MODEL_DIR / f"{name}_model.h5", compile=False)
-    raise ValueError(f"Unknown model name: {name}")
+SHORT_HORIZON_MODELS = {"XGBoost", "LSTM", "GRU"}
+LONG_HORIZON_MODELS = {"SARIMA", "Prophet"}
+SHORT_HORIZON_CUTOFF_HOURS = 48
+SEQ_LEN = 24
 
 
 # ---------------------------------------------------------------------------
-# HISTORICAL BACKTEST — predict within a date range the data already covers,
-# using real (not estimated) feature values. Good for the dashboard's
-# Overview / Model Insights pages, and for honest accuracy demos.
+# Region name helpers
 # ---------------------------------------------------------------------------
-# --- Add these imports near the top of src/predict.py ---
-import tensorflow as tf  # already imported for LSTM/GRU future forecasting
+
+def region_safe_name(region_col: str) -> str:
+    """'Northen Region Hourly Demand' -> 'Northen'. Matches the naming
+    used by notebooks/13-17_regional_*.py when saving model files."""
+    return region_col.split(" Region")[0].replace(" ", "_")
 
 
-# ---------------------------------------------------------------------------
-# HISTORICAL BACKTEST — extended to support Prophet, SARIMA, LSTM, GRU
-# in addition to XGBoost. ARIMA is intentionally excluded — see note below.
-# ---------------------------------------------------------------------------
-def predict_historical(model_name: str, start_date: str, end_date: str) -> pd.DataFrame:
-    model_name = model_name.lower()
-
-    if model_name == "xgboost":
-        return _predict_historical_xgboost(start_date, end_date)
-    if model_name == "prophet":
-        return _predict_historical_prophet(start_date, end_date)
-    if model_name == "sarima":
-        return _predict_historical_sarima(start_date, end_date)
-    if model_name in ("lstm", "gru"):
-        return _predict_historical_sequence_model(model_name, start_date, end_date)
-    if model_name == "arima":
-        raise NotImplementedError(
-            "Live historical backtesting isn't supported for ARIMA, since it was "
-            "trained as 6 separate yearly models rather than one continuous model. "
-            "Use the pre-generated charts instead: "
-            "results/figures/arima_forecast_<year>.png"
-        )
-    raise ValueError(f"Unknown model name: {model_name}")
-
-
-def _predict_historical_xgboost(start_date: str, end_date: str) -> pd.DataFrame:
-    featured_df = load_featured_data()
-    mask = (featured_df["datetime"] >= start_date) & (featured_df["datetime"] <= end_date)
-    subset = featured_df.loc[mask].reset_index(drop=True)
-    if subset.empty:
-        raise ValueError(f"No data found between {start_date} and {end_date}")
-
-    model = load_model_by_name("xgboost")
-    preds = model.predict(subset[FEATURE_COLS])
-
-    return pd.DataFrame({
-        "datetime": subset["datetime"],
-        "actual": subset[TARGET_COL],
-        "predicted": preds,
-    })
-
-
-def _predict_historical_prophet(start_date: str, end_date: str) -> pd.DataFrame:
-    """Prophet can predict on any past 'ds' date directly — no special handling
-    needed, unlike SARIMA/LSTM/GRU which are stateful sequence models."""
-    model = load_model_by_name("prophet")
-    clean_df = load_clean_data()
-
-    mask = (clean_df["datetime"] >= start_date) & (clean_df["datetime"] <= end_date)
-    subset = clean_df.loc[mask].reset_index(drop=True)
-    if subset.empty:
-        raise ValueError(f"No data found between {start_date} and {end_date}")
-
-    future = subset.rename(columns={"datetime": "ds"})[["ds", TEMP_COL]]
-    forecast = model.predict(future)
-
-    return pd.DataFrame({
-        "datetime": subset["datetime"],
-        "actual": subset[TARGET_COL],
-        "predicted": forecast["yhat"].values,
-    })
-
-
-def _predict_historical_sarima(start_date: str, end_date: str) -> pd.DataFrame:
-    """SARIMA needs in-sample prediction (get_prediction), not forecast() —
-    forecast() only extrapolates forward from the model's internal end point.
-    We extend the model with the held-out test data first (same trick used
-    in predict_future), so in-sample prediction can reach right up to the
-    real dataset end (~2024-04-30), not just the original training cutoff.
-
-    Note: SARIMA operates on DAILY data — start_date/end_date get resampled
-    to whole days, so hourly-level actual/predicted comparison isn't possible
-    here the way it is for XGBoost/Prophet.
-    """
-    model = load_model_by_name("sarima")
-    clean_df = load_clean_data()
-    daily_series = clean_df.set_index("datetime")[TARGET_COL].resample("D").mean()
-
-    daily_split_idx = int(len(daily_series) * 0.8)
-    held_out_test = daily_series.iloc[daily_split_idx:]
-    extended_model = model.append(held_out_test, refit=False)
-
-    start_ts = pd.Timestamp(start_date).normalize()
-    end_ts = pd.Timestamp(end_date).normalize()
-
-    if start_ts < daily_series.index.min() or end_ts > daily_series.index.max():
+def _check_region(region: str):
+    """Validates region is a known column — no longer blocks non-National
+    regions, since regional models now exist."""
+    if region not in load_data.REGION_COLUMNS:
         raise ValueError(
-            f"Date range must be within the dataset's known range "
-            f"({daily_series.index.min().date()} to {daily_series.index.max().date()})"
+            f"Unknown region '{region}'. Must be one of: {load_data.REGION_COLUMNS}"
         )
 
-    pred_result = extended_model.get_prediction(start=start_ts, end=end_ts)
-    predicted = pred_result.predicted_mean
 
-    actual = daily_series.loc[start_ts:end_ts]
+def _is_national(region: str) -> bool:
+    return region == load_data.TARGET_COL
 
-    return pd.DataFrame({
-        "datetime": actual.index,
-        "actual": actual.values,
-        "predicted": predicted.reindex(actual.index).values,
-    })
-
-
-def _predict_historical_sequence_model(model_name: str, start_date: str, end_date: str) -> pd.DataFrame:
-    """LSTM/GRU need a real 24-hour window of ACTUAL prior values ending right
-    before each target hour — unlike predict_future, which recursively feeds
-    its own predictions forward, this uses genuine historical data throughout,
-    since everything in this range is already known.
-    """
-    model = tf.keras.models.load_model(MODEL_DIR / f"{model_name}_model.h5", compile=False)
-    scaler = joblib.load(SCALER_DIR / "minmax_scaler.pkl")
-    featured_df = load_featured_data()
-
-    scaled_col = f"{TARGET_COL} (scaled)"
-    full_series = featured_df.set_index("datetime")[scaled_col]
-
-    start_ts = pd.Timestamp(start_date)
-    end_ts = pd.Timestamp(end_date)
-    target_range = full_series.loc[start_ts:end_ts]
-    if target_range.empty:
-        raise ValueError(f"No data found between {start_date} and {end_date}")
-
-    predictions = []
-    for target_dt in target_range.index:
-        window_start = target_dt - pd.Timedelta(hours=WINDOW_SIZE)
-        window = full_series.loc[window_start: target_dt - pd.Timedelta(hours=1)]
-        if len(window) < WINDOW_SIZE:
-            continue  # not enough history before this point (e.g. very start of dataset)
-
-        x = window.values[-WINDOW_SIZE:].reshape(1, WINDOW_SIZE, 1).astype("float32")
-        scaled_pred = float(model.predict(x, verbose=0).flatten()[0])
-        pred_mw = float(scaler.inverse_transform([[scaled_pred]])[0][0])
-        predictions.append({"datetime": target_dt, "predicted": pred_mw})
-
-    pred_df = pd.DataFrame(predictions)
-    actual_df = featured_df[["datetime", TARGET_COL]].rename(columns={TARGET_COL: "actual"})
-    result = pred_df.merge(actual_df, on="datetime", how="left")
-    return result[["datetime", "actual", "predicted"]]
 
 # ---------------------------------------------------------------------------
-# FUTURE FORECAST — genuinely extends beyond the dataset's real coverage.
-# Continues from the dataset's last known timestamp, NOT from today's real
-# calendar date (the models have no knowledge of anything after ~Apr 2024).
+# Model recommendation / guardrails (unchanged)
 # ---------------------------------------------------------------------------
-def predict_future(model_name: str, periods: int) -> pd.DataFrame:
-    model_name = model_name.lower()
-    if model_name == "xgboost":
-        return _predict_future_xgboost(periods)
-    if model_name in ("lstm", "gru"):
-        return _predict_future_sequence_model(model_name, periods)
-    if model_name == "sarima":
-        return _predict_future_sarima(periods)
-    if model_name == "prophet":
-        return _predict_future_prophet(periods)
-    raise ValueError(f"Unsupported model for future forecasting: {model_name}")
+
+def recommend_model(horizon_hours: int) -> dict:
+    if horizon_hours <= SHORT_HORIZON_CUTOFF_HOURS:
+        return {
+            "recommended": "XGBoost", "category": "short",
+            "note": (f"Horizon is {horizon_hours}hr (<= {SHORT_HORIZON_CUTOFF_HOURS}hr). "
+                      f"XGBoost/LSTM/GRU are recommended — they rely on recent lag "
+                      f"values, which are reliable at this range."),
+        }
+    return {
+        "recommended": "SARIMA", "category": "long",
+        "note": (f"Horizon is {horizon_hours}hr (> {SHORT_HORIZON_CUTOFF_HOURS}hr). "
+                  f"SARIMA/Prophet are recommended — XGBoost/LSTM/GRU's accuracy "
+                  f"drops sharply here since predictions compound as lag inputs."),
+    }
 
 
-def _predict_future_xgboost(periods: int) -> pd.DataFrame:
-    model = load_model_by_name("xgboost")
-    clean_df = load_clean_data()
-
-    climatology_cols = ["max_temp", "Monthly_load"] + REGION_COLS
-    climatology = build_climatology(clean_df, climatology_cols)
-
-    history = clean_df.set_index("datetime")[TARGET_COL]
-    last_dt = clean_df["datetime"].max()
-
-    predictions = []
-    for step in range(1, periods + 1):
-        target_dt = last_dt + pd.Timedelta(hours=step)
-        row = {"datetime": target_dt}
-        row.update(add_time_features(pd.DataFrame({"datetime": [target_dt]})).iloc[0].to_dict())
-        row.update(compute_lag_and_rolling(history, target_dt))
-        for col in climatology_cols:
-            row[col] = estimate_value(climatology, col, target_dt)
-
-        X_row = pd.DataFrame([row])[FEATURE_COLS]
-        pred = float(model.predict(X_row)[0])
-        predictions.append({"datetime": target_dt, "predicted": pred})
-
-        history.loc[target_dt] = pred  # feed prediction back in for next step's lags
-
-    return pd.DataFrame(predictions)
+def check_guardrail(model_name: str, horizon_hours: int) -> dict:
+    rec = recommend_model(horizon_hours)
+    is_short_choice = model_name in SHORT_HORIZON_MODELS
+    is_long_choice = model_name in LONG_HORIZON_MODELS
+    mismatch = (rec["category"] == "short" and is_long_choice) or (
+        rec["category"] == "long" and is_short_choice
+    )
+    if not mismatch:
+        return {"ok": True, "message": ""}
+    return {"ok": False, "message": f"{model_name} isn't the best fit for a {horizon_hours}hr horizon. {rec['note']}"}
 
 
-def _predict_future_sequence_model(model_name: str, periods: int) -> pd.DataFrame:
-    model = load_model_by_name(model_name)
-    scaler = joblib.load(SCALER_DIR / "minmax_scaler.pkl")
-    featured_df = load_featured_data()
+# ---------------------------------------------------------------------------
+# Model loading — now region-aware
+# ---------------------------------------------------------------------------
 
-    scaled_col = f"{TARGET_COL} (scaled)"
-    scaled_series = featured_df[scaled_col].values.astype("float32")
-    window = list(scaled_series[-WINDOW_SIZE:])
-    last_dt = featured_df["datetime"].max()
+def _model_path(model_name: str, region: str, ext: str) -> str:
+    """Resolves National vs Regional file paths using each notebook's
+    save-naming convention."""
+    if _is_national(region):
+        filename = {
+            "SARIMA": "sarima_model", "Prophet": "prophet_model",
+            "XGBoost": "xgboost_model", "LSTM": "lstm_model", "GRU": "gru_model",
+        }[model_name]
+        return os.path.join(MODELS_DIR, f"{filename}.{ext}")
 
-    predictions = []
-    for step in range(1, periods + 1):
-        x = np.array(window[-WINDOW_SIZE:]).reshape(1, WINDOW_SIZE, 1)
-        scaled_pred = float(model.predict(x, verbose=0).flatten()[0])
-        window.append(scaled_pred)
-
-        target_dt = last_dt + pd.Timedelta(hours=step)
-        pred_mw = float(scaler.inverse_transform([[scaled_pred]])[0][0])
-        predictions.append({"datetime": target_dt, "predicted": pred_mw})
-
-    return pd.DataFrame(predictions)
-
-
-def _predict_future_sarima(periods: int) -> pd.DataFrame:
-    model = load_model_by_name("sarima")
-    clean_df = load_clean_data()
-
-    daily_series = clean_df.set_index("datetime")[TARGET_COL].resample("D").mean()
-    daily_split_idx = int(len(daily_series) * 0.8)
-    held_out_test = daily_series.iloc[daily_split_idx:]
-
-    # Extend the fitted model with the held-out data it was tested on,
-    # so its internal "last known point" becomes the true dataset end
-    # (~2024-04-30), not the original training cutoff (~2023-04-07)
-    extended_model = model.append(held_out_test, refit=False)
-
-    forecast = extended_model.forecast(steps=periods)
-    return pd.DataFrame({"datetime": forecast.index, "predicted": forecast.values})
+    safe_region = region_safe_name(region)
+    prefix = {
+        "SARIMA": "sarima", "Prophet": "prophet",
+        "XGBoost": "xgboost", "LSTM": "lstm", "GRU": "gru",
+    }[model_name]
+    return os.path.join(REGIONAL_MODELS_DIR, f"{prefix}_{safe_region}.{ext}")
 
 
-def _predict_future_prophet(periods: int) -> pd.DataFrame:
-    model = load_model_by_name("prophet")
-    clean_df = load_clean_data()
-    climatology = build_climatology(clean_df, ["max_temp"])
+def load_model(model_name: str, region: str = None):
+    region = region or load_data.TARGET_COL
+    if model_name == "ARIMA":
+        raise NotImplementedError(
+            "ARIMA doesn't support live prediction for National or any region "
+            "(trained as 6 separate yearly models, National only). Show the "
+            "static charts on the Model Insights page instead."
+        )
 
-    last_dt = clean_df["datetime"].max()
-    future_dates = pd.date_range(last_dt + pd.Timedelta(hours=1), periods=periods, freq="H")
-    future_df = pd.DataFrame({"ds": future_dates})
-    future_df["max_temp"] = future_df["ds"].apply(lambda dt: estimate_value(climatology, "max_temp", dt))
+    if model_name in ("SARIMA", "XGBoost"):
+        path = _model_path(model_name, region, "pkl")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"No saved model found for {model_name}/{region} at {path}")
+        try:
+            with open(path, "rb") as f:
+                return pickle.load(f)
+        except pickle.UnpicklingError:
+            import joblib
+            return joblib.load(path)
 
-    forecast = model.predict(future_df)
-    return pd.DataFrame({"datetime": forecast["ds"], "predicted": forecast["yhat"]})
+    if model_name == "Prophet":
+        path = _model_path(model_name, region, "json")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"No saved model found for {model_name}/{region} at {path}")
+        from prophet.serialize import model_from_json
+        with open(path, "r") as f:
+            return model_from_json(f.read())
+
+    if model_name in ("LSTM", "GRU"):
+        path = _model_path(model_name, region, "h5")
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"No saved model found for {model_name}/{region} at {path}")
+        import tensorflow as tf
+        return tf.keras.models.load_model(path, compile=False)
+
+    raise ValueError(f"Unknown model_name: {model_name}")
+
+
+def load_scaler(region: str = None):
+    """LSTM/GRU need a region-specific scaler — different regions have very
+    different demand scales, so National's scaler can't be reused."""
+    region = region or load_data.TARGET_COL
+    import joblib
+    if _is_national(region):
+        path = SCALER_PATH
+    else:
+        safe_region = region_safe_name(region)
+        path = os.path.join(REGIONAL_SCALER_DIR, f"minmax_scaler_{safe_region}.pkl")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Scaler not found for region '{region}' at {path}")
+    return joblib.load(path)
+
+
+def _feature_columns_for(region: str) -> list:
+    """National's model uses all 5 regions as input features. Each regional
+    model uses the OTHER 4 regions (excluding itself) as input features —
+    matches notebooks/13_regional_xgboost.py's regional_feature_columns()."""
+    cols = ["hour", "day_of_week", "month", "year", "is_weekend", "is_holiday"]
+    cols += [f"lag_{lag}hr" for lag in features.LAG_HOURS]
+    cols += [f"rolling_avg_{w}hr" for w in features.ROLLING_WINDOWS]
+    cols += ["max_temp", "Monthly_load"]
+    cols += [c for c in load_data.REGION_COLUMNS if c != region and c != load_data.TARGET_COL] \
+        if _is_national(region) else \
+        [c for c in load_data.REGION_COLUMNS if c != region]
+    return cols
+
+
+# ---------------------------------------------------------------------------
+# Historical (backtest) predictions — now region-aware
+# ---------------------------------------------------------------------------
+
+def predict_historical(model_name: str, start_date, end_date, region: str = "National") -> dict:
+    region = load_data.TARGET_COL if region in ("National", None) else region
+    _check_region(region)
+    start_date, end_date = pd.to_datetime(start_date), pd.to_datetime(end_date)
+    target_col = region
+    feature_cols = _feature_columns_for(region)
+
+    if model_name in ("XGBoost",):
+        clean_df = load_data.load_clean_data()
+        feat_df = features.build_features(clean_df, target_col=target_col)
+        feat_df = feat_df.dropna(subset=feature_cols + [target_col])
+        window = feat_df.loc[start_date:end_date]
+        model = load_model(model_name, region)
+        X = window[feature_cols]
+        y_true = window[target_col]
+        y_pred = model.predict(X)
+        out_index = window.index
+
+    elif model_name in ("LSTM", "GRU"):
+        clean_df = load_data.load_clean_data()
+        model = load_model(model_name, region)
+        scaler = load_scaler(region)
+        scaled = pd.Series(
+            scaler.transform(clean_df[[target_col]])[:, 0], index=clean_df.index
+        )
+        window = scaled.loc[start_date:end_date]
+
+        X_seq, y_true_list, idx_list = [], [], []
+        for ts in window.index:
+            seq_slice = scaled.loc[:ts].tail(SEQ_LEN)
+            if len(seq_slice) < SEQ_LEN:
+                continue
+            X_seq.append(seq_slice.values.reshape(-1, 1))
+            y_true_list.append(clean_df.loc[ts, target_col])
+            idx_list.append(ts)
+
+        X_seq = np.array(X_seq)
+        y_pred_scaled = model.predict(X_seq, verbose=0).flatten()
+        y_pred = scaler.inverse_transform(y_pred_scaled.reshape(-1, 1)).flatten()
+        y_true = np.array(y_true_list)
+        out_index = idx_list
+
+    elif model_name == "SARIMA":
+        model = load_model(model_name, region)
+        daily = load_data.load_clean_data()[target_col].resample("D").mean()
+        pred = model.predict(start=start_date, end=end_date)
+        y_true = daily.loc[start_date:end_date]
+        y_pred = pred.reindex(y_true.index)
+        out_index = y_true.index
+
+    elif model_name == "Prophet":
+        model = load_model(model_name, region)
+        clean = load_data.load_clean_data()
+        daily = clean[[target_col, load_data.TEMP_COL]].resample("D").mean()
+        future = daily.loc[start_date:end_date].reset_index()
+        future = future.rename(columns={load_data.DATETIME_COL: "ds"})
+        forecast = model.predict(future[["ds", load_data.TEMP_COL]])
+        y_true = daily.loc[start_date:end_date, target_col].values
+        y_pred = forecast["yhat"].values
+        out_index = daily.loc[start_date:end_date].index
+
+    else:
+        raise ValueError(f"Unsupported model for historical predict: {model_name}")
+
+    out = pd.DataFrame({"actual": y_true, "predicted": y_pred}, index=out_index)
+    out.index.name = "datetime"
+    metrics = evaluate.compute_metrics(out["actual"], out["predicted"])
+    return {"df": out.reset_index(), "metrics": metrics}
+
+
+# ---------------------------------------------------------------------------
+# Future (genuine forecast) predictions — now region-aware
+# ---------------------------------------------------------------------------
+
+def predict_future(model_name: str, steps_ahead: int, region: str = "National") -> dict:
+    region = load_data.TARGET_COL if region in ("National", None) else region
+    _check_region(region)
+    target_col = region
+    last_date = load_data.get_last_known_date()
+    disclaimer = (
+        f"This forecast continues from {last_date.date()} (the dataset's last "
+        f"known date), not from today."
+    )
+
+    if model_name in ("XGBoost", "LSTM", "GRU"):
+        clean_df = load_data.load_clean_data()
+        feature_cols = _feature_columns_for(region)
+        history = features.build_features(clean_df, target_col=target_col)
+        model = load_model(model_name, region)
+        scaler = load_scaler(region) if model_name in ("LSTM", "GRU") else None
+
+        preds = []
+        future_ts = last_date
+        for _ in range(steps_ahead):
+            future_ts = future_ts + pd.Timedelta(hours=1)
+            row = pd.DataFrame(index=[future_ts])
+            row = features.add_calendar_features(row)
+            for lag in features.LAG_HOURS:
+                lag_ts = future_ts - pd.Timedelta(hours=lag)
+                row[f"lag_{lag}hr"] = history[target_col].get(lag_ts, np.nan)
+            for w in features.ROLLING_WINDOWS:
+                row[f"rolling_avg_{w}hr"] = history[target_col].tail(w).mean()
+            row[load_data.TEMP_COL] = history[load_data.TEMP_COL].iloc[-1]
+            # Other regions carried forward as last-known value (simple estimate)
+            for other_col in [c for c in load_data.REGION_COLUMNS if c != target_col]:
+                if other_col in feature_cols:
+                    row[other_col] = history[other_col].iloc[-1]
+            row = row.dropna(axis=1, how="all")
+
+            X = row.reindex(columns=feature_cols, fill_value=np.nan)
+            if X.isnull().any().any():
+                X = X.fillna(method="ffill", axis=1).fillna(method="bfill", axis=1)
+
+            if model_name == "XGBoost":
+                y_next = float(model.predict(X)[0])
+            else:
+                seq = history[[target_col]].tail(SEQ_LEN - 1)
+                seq_scaled = scaler.transform(seq.values)
+                x_new_scaled = scaler.transform([[X[feature_cols[0]].values[0]]]) \
+                    if False else None  # placeholder not used; sequence built below
+                last_val_scaled = scaler.transform([[history[target_col].iloc[-1]]])
+                seq_full = np.concatenate([seq_scaled, last_val_scaled]).reshape(1, SEQ_LEN, 1)
+                y_next_scaled = model.predict(seq_full, verbose=0)[0][0]
+                y_next = float(scaler.inverse_transform([[y_next_scaled]])[0][0])
+
+            preds.append((future_ts, y_next))
+            new_row = pd.DataFrame({target_col: [y_next]}, index=[future_ts])
+            for c in row.columns:
+                if c != target_col and c in history.columns:
+                    new_row[c] = row[c].values[0]
+            history = pd.concat([history, new_row])
+
+        out = pd.DataFrame(preds, columns=["datetime", "predicted"])
+
+    elif model_name == "SARIMA":
+        model = load_model(model_name, region)
+        steps_days = max(1, steps_ahead // 24)
+        forecast = model.get_forecast(steps=steps_days)
+        idx = pd.date_range(last_date.normalize() + pd.Timedelta(days=1), periods=steps_days, freq="D")
+        out = pd.DataFrame({"datetime": idx, "predicted": forecast.predicted_mean.values})
+
+    elif model_name == "Prophet":
+        model = load_model(model_name, region)
+        steps_days = max(1, steps_ahead // 24)
+        future = model.make_future_dataframe(periods=steps_days, freq="D", include_history=False)
+
+        clean = load_data.load_clean_data()
+        monthly_avg_temp = clean.groupby(clean.index.month)[load_data.TEMP_COL].mean()
+        future[load_data.TEMP_COL] = future["ds"].dt.month.map(monthly_avg_temp)
+
+        forecast = model.predict(future)
+        out = forecast[["ds", "yhat"]].rename(columns={"ds": "datetime", "yhat": "predicted"})
+
+    else:
+        raise ValueError(f"Unsupported model for future predict: {model_name}")
+
+    return {"df": out, "disclaimer": disclaimer}
