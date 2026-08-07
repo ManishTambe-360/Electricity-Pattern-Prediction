@@ -184,13 +184,20 @@ def _feature_columns_for(region: str) -> list:
 # ---------------------------------------------------------------------------
 
 def predict_historical(model_name: str, start_date, end_date, region: str = "National") -> dict:
+    if model_name == "ARIMA":
+        raise NotImplementedError(
+            "ARIMA doesn't support live prediction for National or any region "
+            "(trained as 6 separate yearly models). Use the static charts on "
+            "the Model Insights page instead."
+        )
+
     region = load_data.TARGET_COL if region in ("National", None) else region
     _check_region(region)
     start_date, end_date = pd.to_datetime(start_date), pd.to_datetime(end_date)
     target_col = region
     feature_cols = _feature_columns_for(region)
 
-    if model_name in ("XGBoost",):
+    if model_name == "XGBoost":
         clean_df = load_data.load_clean_data()
         feat_df = features.build_features(clean_df, target_col=target_col)
         feat_df = feat_df.dropna(subset=feature_cols + [target_col])
@@ -228,7 +235,10 @@ def predict_historical(model_name: str, start_date, end_date, region: str = "Nat
     elif model_name == "SARIMA":
         model = load_model(model_name, region)
         daily = load_data.load_clean_data()[target_col].resample("D").mean()
-        pred = model.predict(start=start_date, end=end_date)
+        split_idx = int(len(daily) * 0.8)
+        held_out = daily.iloc[split_idx:]
+        extended_model = model.append(held_out, refit=False)
+        pred = extended_model.get_prediction(start=start_date, end=end_date).predicted_mean
         y_true = daily.loc[start_date:end_date]
         y_pred = pred.reindex(y_true.index)
         out_index = y_true.index
@@ -258,6 +268,13 @@ def predict_historical(model_name: str, start_date, end_date, region: str = "Nat
 # ---------------------------------------------------------------------------
 
 def predict_future(model_name: str, steps_ahead: int, region: str = "National") -> dict:
+    if model_name == "ARIMA":
+        raise NotImplementedError(
+            "ARIMA doesn't support live prediction for National or any region "
+            "(trained as 6 separate yearly models). Use the static charts on "
+            "the Model Insights page instead."
+        )
+
     region = load_data.TARGET_COL if region in ("National", None) else region
     _check_region(region)
     target_col = region
@@ -286,7 +303,6 @@ def predict_future(model_name: str, steps_ahead: int, region: str = "National") 
             for w in features.ROLLING_WINDOWS:
                 row[f"rolling_avg_{w}hr"] = history[target_col].tail(w).mean()
             row[load_data.TEMP_COL] = history[load_data.TEMP_COL].iloc[-1]
-            # Other regions carried forward as last-known value (simple estimate)
             for other_col in [c for c in load_data.REGION_COLUMNS if c != target_col]:
                 if other_col in feature_cols:
                     row[other_col] = history[other_col].iloc[-1]
@@ -294,15 +310,13 @@ def predict_future(model_name: str, steps_ahead: int, region: str = "National") 
 
             X = row.reindex(columns=feature_cols, fill_value=np.nan)
             if X.isnull().any().any():
-                X = X.fillna(method="ffill", axis=1).fillna(method="bfill", axis=1)
+                X = X.ffill(axis=1).bfill(axis=1)
 
             if model_name == "XGBoost":
                 y_next = float(model.predict(X)[0])
             else:
                 seq = history[[target_col]].tail(SEQ_LEN - 1)
                 seq_scaled = scaler.transform(seq.values)
-                x_new_scaled = scaler.transform([[X[feature_cols[0]].values[0]]]) \
-                    if False else None  # placeholder not used; sequence built below
                 last_val_scaled = scaler.transform([[history[target_col].iloc[-1]]])
                 seq_full = np.concatenate([seq_scaled, last_val_scaled]).reshape(1, SEQ_LEN, 1)
                 y_next_scaled = model.predict(seq_full, verbose=0)[0][0]
@@ -327,7 +341,8 @@ def predict_future(model_name: str, steps_ahead: int, region: str = "National") 
     elif model_name == "Prophet":
         model = load_model(model_name, region)
         steps_days = max(1, steps_ahead // 24)
-        future = model.make_future_dataframe(periods=steps_days, freq="D", include_history=False)
+        idx = pd.date_range(last_date.normalize() + pd.Timedelta(days=1), periods=steps_days, freq="D")
+        future = pd.DataFrame({"ds": idx})
 
         clean = load_data.load_clean_data()
         monthly_avg_temp = clean.groupby(clean.index.month)[load_data.TEMP_COL].mean()
