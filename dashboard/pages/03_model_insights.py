@@ -1,9 +1,5 @@
 """
 dashboard/pages/03_model_insights.py
-
-Page 3 — Model Insights. Mostly file-reading and display — no real
-computation. Shows the Phase 5-10 comparison table, saved chart images,
-and the written conclusion.
 """
 
 import sys
@@ -14,16 +10,15 @@ import streamlit as st
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.append(PROJECT_ROOT)
+from dashboard.components import theme
 
 FIGURES_DIR = os.path.join(PROJECT_ROOT, "results", "figures")
 METRICS_DIR = os.path.join(PROJECT_ROOT, "results", "metrics")
 
 st.set_page_config(page_title="Model Insights", page_icon="📈", layout="wide")
-st.title("📈 Model Insights")
+theme.inject_css()
+theme.page_header("📈", "Model Insights", "Compare accuracy across all trained models", eyebrow="DIAGNOSTICS")
 
-# ---------------------------------------------------------------------------
-# Comparison table
-# ---------------------------------------------------------------------------
 st.subheader("Model Comparison")
 results_path = os.path.join(METRICS_DIR, "all_models_results.csv")
 if os.path.exists(results_path):
@@ -32,11 +27,7 @@ if os.path.exists(results_path):
 else:
     st.warning(f"Could not find {results_path}. Run Phase 10 first.")
 
-st.divider()
-
-# ---------------------------------------------------------------------------
-# XGBoost feature importance
-# ---------------------------------------------------------------------------
+st.write("")
 st.subheader("XGBoost Feature Importance")
 fi_path = os.path.join(FIGURES_DIR, "xgboost_feature_importance.png")
 if os.path.exists(fi_path):
@@ -44,11 +35,7 @@ if os.path.exists(fi_path):
 else:
     st.caption("xgboost_feature_importance.png not found in results/figures/.")
 
-st.divider()
-
-# ---------------------------------------------------------------------------
-# LSTM / GRU training loss curves
-# ---------------------------------------------------------------------------
+st.write("")
 st.subheader("LSTM / GRU Training Loss")
 c1, c2 = st.columns(2)
 with c1:
@@ -64,11 +51,7 @@ with c2:
     else:
         st.caption("gru_training_loss.png not found.")
 
-st.divider()
-
-# ---------------------------------------------------------------------------
-# ARIMA ACF/PACF + yearly forecast gallery
-# ---------------------------------------------------------------------------
+st.write("")
 st.subheader("ARIMA — ACF/PACF & Yearly Forecasts")
 st.caption("ARIMA doesn't support live backtesting (6 separate yearly models) — this is where its results live instead.")
 
@@ -88,11 +71,7 @@ if yearly_charts:
 else:
     st.caption("No arima_forecast_*.png charts found in results/figures/.")
 
-st.divider()
-
-# ---------------------------------------------------------------------------
-# Written recommendation
-# ---------------------------------------------------------------------------
+st.write("")
 st.subheader("Recommendation")
 conclusion_path = os.path.join(METRICS_DIR, "phase10_conclusion.txt")
 if os.path.exists(conclusion_path):
